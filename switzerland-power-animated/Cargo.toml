@@ -17,19 +17,18 @@ crossbeam-channel = "0.5.16"
 
 [dependencies.sdl2]
 version = "0.38.0"
-default-features = false
-features = ["ttf", "image", "static-link", "use-vcpkg"]
+features = ["ttf", "image", "static-link"]
+
+[target.'cfg(windows)'.dependencies.sdl2]
+version = "0.38.0"
+features = ["use-vcpkg"]
+
+[target.'cfg(not(windows))'.dependencies.sdl2]
+version = "0.38.0"
+features = ["use-pkgconfig"]
 
 [build-dependencies]
 serde_json = "1.0.151"
 derive_more = { workspace = true, features = ["from_str"] }
 hashlink.workspace = true
 parse-format = "0.1.0"
-
-[package.metadata.vcpkg]
-dependencies = ["sdl2", "sdl2-image", "sdl2-ttf"]
-git = "https://github.com/microsoft/vcpkg"
-rev = "2026.02.27" # to check for a new one, check https://github.com/microsoft/vcpkg/releases
-
-[package.metadata.vcpkg.target]
-x86_64-pc-windows-msvc = { triplet = "x64-windows-static-md" }
