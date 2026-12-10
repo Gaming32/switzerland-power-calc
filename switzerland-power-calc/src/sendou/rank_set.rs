@@ -34,8 +34,7 @@ where
 
     fn get_rank_and_index(&self, id: &Id, rating: Glicko2Rating) -> Option<(usize, usize)> {
         let rank = self.get_raw_rank(rating);
-        for index in rank..self.ratings.len() {
-            let (other_id, other_rate) = &self.ratings[index];
+        for (index, (other_id, other_rate)) in self.ratings.iter().enumerate().skip(rank) {
             if other_rate != &rating {
                 break;
             }
