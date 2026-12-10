@@ -720,11 +720,18 @@ async fn run_tournament(
                 let old_rank = ranked_players
                     .get_rank_and_remove(&old_player.id, old_player.rating)
                     .map_or(u32::MAX as usize, |r| r + 1);
-                let new_rank =
-                    ranked_players.insert_and_get_rank(old_player.id.clone(), player.rating) + 1;
-                let rank_change = (old_rank <= show_placement_count
-                    || new_rank <= show_placement_count)
-                    .then_some((old_rank, new_rank));
+                // Uncalced players don't have a rank, so they mustn't affect the ranks of others
+                let rank_change = player
+                    .show_rank()
+                    .then(|| {
+                        let new_rank = ranked_players
+                            .insert_and_get_rank(old_player.id.clone(), player.rating)
+                            + 1;
+                        (old_rank, new_rank)
+                    })
+                    .filter(|(old_rank, new_rank)| {
+                        *old_rank <= show_placement_count || *new_rank <= show_placement_count
+                    });
                 let power_change = PowerChange::new(&old_player, player, rank_change);
 
                 if new_match {
