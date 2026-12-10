@@ -1,6 +1,7 @@
 mod discord;
 pub mod lang;
 pub mod leaderboard;
+mod match_powers;
 mod rank_set;
 pub mod schema;
 mod types;
@@ -12,6 +13,9 @@ use crate::db::{
 };
 use crate::sendou::discord::{DiscordEventHandler, DiscordHttp};
 use crate::sendou::lang::{CommandIdDisplay, Language};
+use crate::sendou::match_powers::{
+    MatchPowers, MatchPowersMap, PowerChange, create_match_power_commands, with_estimated_rank,
+};
 use crate::sendou::schema::{
     GetTournamentBracketResponse, GetTournamentBracketStandingsResponse,
     GetTournamentMatchResponse, GetTournamentResponse, GetTournamentTeamsResponse, MatchData,
@@ -97,6 +101,8 @@ pub async fn sendou_cli(store: &Store, tournament_id: SendouId) -> Result<()> {
 
     let discord_user_languages = Arc::new(DashMap::new());
 
+    let match_powers = Arc::new(RwLock::new(MatchPowersMap::new()));
+
     let (discord_ready_send, discord_ready) = oneshot::channel();
     let language_command_lock = Arc::new(RwLock::new(None));
     let discord_client = serenity::client::ClientBuilder::new(
@@ -108,6 +114,7 @@ pub async fn sendou_cli(store: &Store, tournament_id: SendouId) -> Result<()> {
         language_command: language_command_lock.clone(),
         store: store.clone(),
         language_output: discord_user_languages.clone(),
+        match_powers: match_powers.clone(),
     })
     .activity(ActivityData::competing("Switzerland"))
     .await?;
@@ -167,6 +174,15 @@ pub async fn sendou_cli(store: &Store, tournament_id: SendouId) -> Result<()> {
     *language_command_lock.write().unwrap() = Some(language_command_id);
     drop(language_command_lock);
 
+    let mut match_power_command_ids = Vec::new();
+    for command in create_match_power_commands() {
+        let command = chat_category
+            .guild_id
+            .create_command(&discord_http, command)
+            .await?;
+        match_power_command_ids.push(command.id);
+    }
+
     let guild_channels = get_guild()?
         .channels
         .values()
@@ -193,6 +209,7 @@ pub async fn sendou_cli(store: &Store, tournament_id: SendouId) -> Result<()> {
         &teams,
         &discord_user_languages,
         &discord_channels,
+        &match_powers,
         &tournament_store,
         tournament_id,
     )
@@ -225,6 +242,12 @@ pub async fn sendou_cli(store: &Store, tournament_id: SendouId) -> Result<()> {
     get_guild()?
         .delete_command(discord_http.http(), language_command_id)
         .await?;
+    for command_id in match_power_command_ids {
+        chat_category
+            .guild_id
+            .delete_command(discord_http.http(), command_id)
+            .await?;
+    }
     discord_client.shard_manager.shutdown_all().await;
 
     Ok(())
@@ -553,6 +576,7 @@ async fn run_tournament(
     teams: &TeamsMap<'_>,
     discord_user_languages: &DashMap<UserId, Language>,
     discord_channels: &DiscordChannelsMap,
+    match_powers: &RwLock<MatchPowersMap>,
     store: &TournamentStore,
     tournament_id: SendouId,
 ) -> Result<()> {
@@ -595,9 +619,34 @@ async fn run_tournament(
                 .collect_vec(),
         );
 
+        let mut new_match_powers = MatchPowersMap::new();
+
         for tourney_match in brackets.iter().flat_map(|bracket| &bracket.data.r#match) {
             if command_engine.ignored_matches.contains(&tourney_match.id) {
                 continue;
+            }
+
+            let find_player = |opponent: Option<ParticipantResult>| {
+                let user_id = teams.get(&opponent?.id?)?.members.first()?.user_id;
+                new_players.get(&PlayerId::Sendou(user_id))
+            };
+            if let Some(player1) = find_player(tourney_match.opponent1)
+                && let Some(player2) = find_player(tourney_match.opponent2)
+            {
+                let before = [player1, player2].map(|player| {
+                    let rank = ranked_players
+                        .get_rank(&player.id, player.rating)
+                        .map(|rank| rank + 1)
+                        .filter(|rank| *rank <= show_placement_count);
+                    with_estimated_rank(player, rank)
+                });
+                new_match_powers.insert(
+                    tourney_match.id,
+                    MatchPowers {
+                        before,
+                        changes: None,
+                    },
+                );
             }
 
             if tourney_match.winner_side.is_some() {
@@ -659,7 +708,7 @@ async fn run_tournament(
                                            player,
                                            new_rating,
                                            language|
-                   -> Result<()> {
+                   -> Result<PowerChange> {
                 let player = &mut new_players[player];
                 let old_player = player.clone();
                 player.rating = new_rating;
@@ -676,6 +725,7 @@ async fn run_tournament(
                 let rank_change = (old_rank <= show_placement_count
                     || new_rank <= show_placement_count)
                     .then_some((old_rank, new_rank));
+                let power_change = PowerChange::new(&old_player, player, rank_change);
 
                 if new_match {
                     writeln!(
@@ -687,7 +737,7 @@ async fn run_tournament(
                 // This is separate from new_match because the bot may have crashed after finding the
                 // match but before announcing it
                 if !announced.insert((tourney_match.id, team.id)) {
-                    return Ok(());
+                    return Ok(power_change);
                 }
                 send_progress_message_to_player(
                     http_client,
@@ -707,9 +757,9 @@ async fn run_tournament(
                     top_player_count,
                     language,
                 )?;
-                Ok(())
+                Ok(power_change)
             };
-            update_player(
+            let change1 = update_player(
                 tourney_match.winner_side == Some(Side::Opponent1),
                 team1,
                 team2,
@@ -718,7 +768,7 @@ async fn run_tournament(
                 language1,
             )
             .await?;
-            update_player(
+            let change2 = update_player(
                 tourney_match.winner_side == Some(Side::Opponent2),
                 team2,
                 team1,
@@ -727,7 +777,11 @@ async fn run_tournament(
                 language2,
             )
             .await?;
+            if let Some(powers) = new_match_powers.get_mut(&tourney_match.id) {
+                powers.changes = Some([change1, change2]);
+            }
         }
+        *match_powers.write().unwrap() = new_match_powers;
 
         if tournament.is_finalized {
             break new_players;

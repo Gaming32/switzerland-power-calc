@@ -1,5 +1,6 @@
 use crate::db::Store;
 use crate::sendou::lang::Language;
+use crate::sendou::match_powers::{MatchPowersMap, match_power_response};
 use dashmap::DashMap;
 use serenity::all::{
     Cache, CacheHttp, CommandId, Context, CreateInteractionResponse,
@@ -13,6 +14,7 @@ pub struct DiscordEventHandler {
     pub language_command: Arc<RwLock<Option<CommandId>>>,
     pub store: Store,
     pub language_output: Arc<DashMap<UserId, Language>>,
+    pub match_powers: Arc<RwLock<MatchPowersMap>>,
 }
 
 #[serenity::async_trait]
@@ -27,6 +29,26 @@ impl EventHandler for DiscordEventHandler {
         let Some(command) = interaction.command() else {
             return;
         };
+        let match_id = command
+            .data
+            .options
+            .first()
+            .and_then(|option| option.value.as_i64())
+            .and_then(|id| id.try_into().ok());
+        let match_power_response = match_power_response(
+            &command.data.name,
+            match_id,
+            &self.match_powers.read().unwrap(),
+        );
+        if let Some(response) = match_power_response {
+            let response = CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new().content(response),
+            );
+            if let Err(e) = command.create_response(ctx, response).await {
+                println!("Failed to send match powers response: {e}");
+            }
+            return;
+        }
         if Some(command.data.id) != *self.language_command.read().unwrap() {
             return;
         }

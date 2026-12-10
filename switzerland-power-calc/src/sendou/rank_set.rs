@@ -15,7 +15,6 @@ impl<Id> RankVec<Id>
 where
     Id: PartialEq,
 {
-    #[cfg(test)]
     pub fn get_rank(&self, id: &Id, rating: Glicko2Rating) -> Option<usize> {
         self.get_rank_and_index(id, rating).map(|(rank, _)| rank)
     }
