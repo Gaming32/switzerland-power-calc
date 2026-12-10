@@ -27,7 +27,7 @@ pub fn power_progress_pane(
                 contents: PaneContents::image_png(include_bytes!(
                     "images/power-progress-background.png"
                 ))?,
-                contents_blending: BlendMode::None,
+                contents_blending: BlendMode::NONE,
                 ..Pane::EMPTY
             }
             .build(),

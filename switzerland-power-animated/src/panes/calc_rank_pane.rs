@@ -18,7 +18,7 @@ pub fn calc_rank_pane(bold_font: Rc<FontSet<'static>>) -> Result<BuiltPane> {
                 contents: PaneContents::image_png(include_bytes!(
                     "images/calc-rank-background.png"
                 ))?,
-                contents_blending: BlendMode::None,
+                contents_blending: BlendMode::NONE,
                 ..Pane::EMPTY
             }
             .build(),

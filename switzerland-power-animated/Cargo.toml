@@ -20,11 +20,11 @@ workspace = true
 features = ["ttf", "image", "static-link"]
 
 [target.'cfg(windows)'.dependencies.sdl2]
-version = "0.38.0"
+workspace = true
 features = ["use-vcpkg"]
 
 [target.'cfg(not(windows))'.dependencies.sdl2]
-version = "0.38.0"
+workspace = true
 features = ["use-pkgconfig"]
 
 [build-dependencies]

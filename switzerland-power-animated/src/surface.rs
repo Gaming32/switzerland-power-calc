@@ -33,7 +33,7 @@ impl ScratchSurface for SurfaceRef {
                 }
             }
         } else {
-            self.set_blend_mode(BlendMode::None)?;
+            self.set_blend_mode(BlendMode::NONE)?;
             self.blit(None, dst, dst_rect)?;
         }
         Ok(dst_rect)

@@ -50,7 +50,7 @@ impl Pane {
         anchor: Alignment::CENTER,
         parent_anchor: Alignment::CENTER,
         contents: PaneContents::Null,
-        contents_blending: BlendMode::Blend,
+        contents_blending: BlendMode::BLEND,
         children: vec![],
         extra_behavior: ExtraBehavior::None,
     };
@@ -253,7 +253,7 @@ impl PaneContents {
             PaneContents::Null => {}
             PaneContents::Image(image) => {
                 let mut image = image.borrow_mut();
-                if alpha == 255 && blend_mode == BlendMode::None {
+                if alpha == 255 && blend_mode == BlendMode::NONE {
                     image.set_alpha_mod(255);
                     image.blit_smooth(canvas.surface_mut(), viewport)?;
                 } else {
