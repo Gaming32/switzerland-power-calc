@@ -10,6 +10,10 @@ pub enum ErrorKind {
     Io(#[from] io::Error),
     #[error("CBOR Serialization error: {0}")]
     CborSerialization(#[from] serde_cbor::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Database migration error: {0}")]
+    DatabaseMigration(#[from] sqlx::migrate::MigrateError),
     #[error("JSON Serialization error: {0}")]
     JsonSerialization(#[from] serde_json::Error),
     #[error("CLI error: {0}")]

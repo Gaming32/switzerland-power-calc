@@ -1,4 +1,4 @@
-use crate::db::{Database, PlayerId};
+use crate::db::{PlayerId, Store, database_backup_path};
 use crate::sendou::schema::{GetUserIdsResponse, GetUserResponse};
 use crate::sendou::utils::sendou_read_token_headers;
 use crate::{Result, query_json};
@@ -7,7 +7,6 @@ use itertools::Itertools;
 use reqwest::Client;
 use std::io;
 use std::io::Write;
-use std::path::Path;
 
 #[derive(clap::ValueEnum, Copy, Clone, Debug)]
 pub enum MigrationStyle {
@@ -15,16 +14,15 @@ pub enum MigrationStyle {
     ChangeName,
 }
 
-#[tokio::main]
 pub async fn migration_cli(
     migration_style: MigrationStyle,
-    in_db: &Path,
-    out_db: &Path,
+    store: &Store,
     query: Option<&Vec<String>>,
 ) -> Result<()> {
-    let db = Database::read(in_db)?;
-    let queried_players = db
-        .clone()
+    store.check_no_ongoing().await?;
+    let queried_players = store
+        .latest()
+        .await?
         .query(query, false)
         .into_iter()
         .filter(|x| matches!(x.id, PlayerId::LegacyName(_)))
@@ -45,7 +43,6 @@ pub async fn migration_cli(
     let client = Client::builder()
         .default_headers(sendou_read_token_headers()?)
         .build()?;
-    let mut players_map = db.clone().into_map();
     let mut player_name = String::new();
 
     for player in queried_players {
@@ -94,13 +91,20 @@ pub async fn migration_cli(
                 (PlayerId::LegacyName(real_name.to_string()), None)
             }
         };
-        let mut real_player = players_map.remove(&player.id).unwrap();
-        real_player.id = new_id;
-        real_player.display_name = new_display_name;
-        players_map.insert(real_player.id.clone(), real_player);
+        if !store
+            .rename_legacy_player(legacy_name, &new_id, new_display_name.as_deref())
+            .await?
+        {
+            println!(
+                "{}",
+                Color::Red.paint("There's already a player with that ID. Skipping.")
+            );
+        }
     }
 
-    Database::new_from_map(players_map).write(out_db)?;
+    store
+        .backup_or_warn(database_backup_path()?.as_deref())
+        .await;
     Ok(())
 }
 

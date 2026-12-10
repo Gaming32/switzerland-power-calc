@@ -4,13 +4,12 @@ mod error;
 mod migration;
 mod sendou;
 
-use crate::db::{Database, SwitzerlandPlayer, SwitzerlandPlayerMap};
+use crate::db::{Store, SwitzerlandPlayer, SwitzerlandPlayerMap};
 use crate::migration::MigrationStyle;
 use crate::sendou::leaderboard::generate_leaderboard_messages;
 use crate::sendou::{SendouId, migration_cli, sendou_cli};
 use clap::Parser;
 use error::{Error, Result};
-use hashlink::LinkedHashMap;
 use itertools::Itertools;
 use skillratings::glicko2::Glicko2Rating;
 use std::backtrace::BacktraceStatus;
@@ -35,46 +34,47 @@ struct Args {
 #[derive(clap::Subcommand, Debug)]
 enum Commands {
     /// Initialize the power database
-    Init {
-        /// The path to the database file to create
-        db: PathBuf,
+    Init,
+    /// Create the power database from old CBOR databases
+    Import {
+        /// The paths to the CBOR databases, ordered from oldest to newest
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Query the database
     Query {
-        /// The path to the database
-        db: PathBuf,
         /// The users to query. If none specified, query all
         query: Option<Vec<String>>,
         /// Output powers to more decimal places, as well as outputting the deviation and volatility
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Summarizes the differences between databases
+    /// Summarizes the differences between tournaments
     Compare {
-        /// The path to the old database
-        old_db: PathBuf,
-        /// The path to the new database
-        new_db: PathBuf,
+        /// The sendou.ink ID of the old tournament. Defaults to the one before the new tournament.
+        #[arg(long)]
+        from: Option<SendouId>,
+        /// The sendou.ink ID of the new tournament. Defaults to the latest one.
+        #[arg(long)]
+        to: Option<SendouId>,
         /// The users to query. If none specified, query all
         query: Option<Vec<String>>,
     },
-    /// Automatically process a tournament being run on sendou.ink
+    /// Automatically process a tournament being run on sendou.ink. Resumes the tournament if it's
+    /// ongoing, or redoes it if it's already finalized.
     Sendou {
-        /// The path to the input database
-        in_db: PathBuf,
-        /// The path to the database to create as a result
-        out_db: PathBuf,
-        /// The URL to the tournament on sendou.ink
+        /// The ID of the tournament on sendou.ink
+        tournament_id: SendouId,
+    },
+    /// Give up on an ongoing tournament. If it was being redone, its previous results are kept.
+    Abandon {
+        /// The ID of the tournament on sendou.ink
         tournament_id: SendouId,
     },
     /// Migrate old string IDs to new Sendou-based IDs or to other names
     MigrateNames {
         /// The style of migration to perform
         style: MigrationStyle,
-        /// The path to the input database
-        in_db: PathBuf,
-        /// The path to the database to create as a result
-        out_db: PathBuf,
         /// The users to migrate. If none specified, query all
         query: Option<Vec<String>>,
     },
@@ -99,14 +99,13 @@ enum Commands {
     },
     /// Generate a leaderboard message for display in Discord
     Leaderboard {
-        /// The path to an old database to compare with
+        /// The sendou.ink ID of an old tournament to compare with. Defaults to the one before the
+        /// latest.
         #[arg(short, long)]
-        comparison: Option<PathBuf>,
+        comparison: Option<SendouId>,
         /// Splits the leaderboard into parts so it doesn't go over this length.
         #[arg(short, long)]
         max_message_length: Option<NonZeroUsize>,
-        /// The path to the database
-        db: PathBuf,
     },
 }
 
@@ -210,9 +209,10 @@ impl From<ParsedMatchOutcome> for MatchOutcome {
     }
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let args = Args::parse();
-    if let Err(e) = run(args) {
+    if let Err(e) = run(args).await {
         eprintln!("{e}");
         if e.backtrace.status() == BacktraceStatus::Captured {
             eprintln!("{}", e.backtrace);
@@ -221,7 +221,7 @@ fn main() {
     }
 }
 
-fn run(args: Args) -> Result<()> {
+async fn run(args: Args) -> Result<()> {
     use Commands::*;
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -231,12 +231,38 @@ fn run(args: Args) -> Result<()> {
         )
         .init();
     match args.command {
-        Init { db } => {
-            db::init_db(&db)?;
-            println!("Initialized DB at {}", db.display());
+        Init => {
+            let path = db::database_path()?;
+            Store::create(path.clone()).await?.close().await;
+            println!("Initialized DB at {}", path.display());
         }
-        Query { db, query, verbose } => {
-            let results = db::query(&db, query.as_ref(), true)?;
+        Import { files } => {
+            let snapshots = files
+                .iter()
+                .map(|file| {
+                    let db = db::read_cbor(file).map_err(|err| {
+                        Error::from(format!("Failed to read {}: {err}", file.display()))
+                    })?;
+                    let name = file.file_stem().unwrap_or_default();
+                    Ok((name.to_string_lossy().into_owned(), db))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let path = db::database_path()?;
+            let store = Store::open_or_create(path.clone()).await?;
+            store.import(&snapshots).await?;
+            println!(
+                "Imported {} database(s) into {}",
+                snapshots.len(),
+                path.display()
+            );
+            store
+                .backup_or_warn(db::database_backup_path()?.as_deref())
+                .await;
+            store.close().await;
+        }
+        Query { query, verbose } => {
+            let store = open_store().await?;
+            let results = store.latest().await?.query(query.as_ref(), true);
             println!("Found {} players:", results.len());
             for player in results {
                 if !verbose {
@@ -251,30 +277,37 @@ fn run(args: Args) -> Result<()> {
                 }
             }
         }
-        Compare {
-            old_db,
-            new_db,
-            query,
-        } => {
-            let old_results = db::query(&old_db, None, true)?
-                .into_iter()
-                .map(|x| (x.id.clone(), x))
-                .collect::<LinkedHashMap<_, _>>();
-            let new_results = db::query(&new_db, query.as_ref(), true)?;
+        Compare { from, to, query } => {
+            let store = open_store().await?;
+            let (before, after) = store.before_and_after(to).await?;
+            let old_results = match from {
+                Some(from) => store.after(from).await?,
+                None => before.unwrap_or_default(),
+            }
+            .into_map();
+            let new_results = after.query(query.as_ref(), true);
             println!("Found {} players:", new_results.len());
             summarize_differences(&old_results, &new_results);
         }
-        Sendou {
-            in_db,
-            out_db,
-            tournament_id,
-        } => sendou_cli(&in_db, &out_db, tournament_id)?,
-        MigrateNames {
-            style,
-            in_db,
-            out_db,
-            query,
-        } => migration_cli(style, &in_db, &out_db, query.as_ref())?,
+        Sendou { tournament_id } => {
+            let store = open_store().await?;
+            sendou_cli(&store, tournament_id).await?;
+            store.close().await;
+        }
+        Abandon { tournament_id } => {
+            let store = open_store().await?;
+            if store.abandon_tournament(tournament_id).await? {
+                println!("Stopped redoing tournament {tournament_id}. Its old results were kept.");
+            } else {
+                println!("Abandoned tournament {tournament_id}");
+            }
+            store.close().await;
+        }
+        MigrateNames { style, query } => {
+            let store = open_store().await?;
+            migration_cli(style, &store, query.as_ref()).await?;
+            store.close().await;
+        }
         Animate {
             quality,
             lossless,
@@ -303,14 +336,15 @@ fn run(args: Args) -> Result<()> {
         Leaderboard {
             comparison,
             max_message_length,
-            db,
         } => {
-            let db = Database::read(&db)?;
-            let old_players = comparison
-                .map(|p| Database::read(&p))
-                .transpose()?
-                .map(Database::into_map)
-                .unwrap_or_else(|| db.clone().into_map());
+            let store = open_store().await?;
+            let (before, db) = store.before_and_after(None).await?;
+            let old_players = match comparison {
+                Some(comparison) => Some(store.after(comparison).await?),
+                None => before,
+            }
+            .unwrap_or_else(|| db.clone())
+            .into_map();
             let max_message_length = max_message_length.map(NonZeroUsize::get);
             let messages = generate_leaderboard_messages(
                 &old_players,
@@ -334,6 +368,10 @@ fn run(args: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn open_store() -> Result<Store> {
+    Store::open(db::database_path()?).await
 }
 
 pub const MAXIMUM_CALCED_RD: f64 = 170.0;

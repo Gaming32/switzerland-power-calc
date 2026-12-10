@@ -1,48 +1,35 @@
-use crate::MAXIMUM_CALCED_RD;
-use crate::error::Result;
+mod cbor;
+mod store;
+
+use crate::error::{ErrorKind, Result};
 use crate::sendou::SendouId;
 use crate::sendou::lang::Language;
 use hashlink::LinkedHashMap;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
-use serde_repr::{Deserialize_repr, Serialize_repr};
+use serde::Deserialize;
 use skillratings::glicko2::Glicko2Rating;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fs;
+use std::env::VarError;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::PathBuf;
+
+pub use cbor::read_cbor;
+pub use store::{BeginMode, LiveState, NewTeam, SavedTeam, Store, TournamentStore};
 
 pub type SwitzerlandPlayerMap = LinkedHashMap<PlayerId, SwitzerlandPlayer>;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct Database {
+/// A snapshot of all players, sorted by rating
+#[derive(Debug, Clone, Default)]
+pub struct TournamentRatingSnapshot {
     pub players: Vec<SwitzerlandPlayer>,
-    #[serde(default)]
-    version: DbVersion,
 }
 
-#[derive(
-    Serialize_repr, Deserialize_repr, Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Default,
-)]
-#[repr(u32)]
-enum DbVersion {
-    #[default]
-    Old,
-    AddedCalced,
-}
-
-impl DbVersion {
-    const CURRENT: Self = Self::AddedCalced;
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct SwitzerlandPlayer {
     #[serde(alias = "name")]
     pub id: PlayerId,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<Language>,
     #[serde(default)]
     pub calced: bool,
@@ -56,7 +43,7 @@ pub struct SwitzerlandPlayer {
     pub unrated: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Deserialize, Debug, Clone, Hash, Eq, PartialEq)]
 #[serde(untagged)]
 pub enum PlayerId {
     Sendou(SendouId),
@@ -109,14 +96,7 @@ impl Default for PlayerId {
     }
 }
 
-impl Database {
-    pub fn new() -> Self {
-        Self {
-            players: vec![],
-            version: DbVersion::CURRENT,
-        }
-    }
-
+impl TournamentRatingSnapshot {
     pub fn new_from_map(map: SwitzerlandPlayerMap) -> Self {
         let mut result = Self {
             players: map
@@ -124,26 +104,9 @@ impl Database {
                 .map(|(_, v)| v)
                 .filter(|x| !x.unrated)
                 .collect(),
-            version: DbVersion::CURRENT,
         };
         result.sort();
         result
-    }
-
-    fn migrate(&mut self) {
-        while self.version < DbVersion::CURRENT {
-            match self.version {
-                DbVersion::Old => {
-                    for player in &mut self.players {
-                        if player.rating.deviation <= MAXIMUM_CALCED_RD {
-                            player.calced = true;
-                        }
-                    }
-                    self.version = DbVersion::AddedCalced;
-                }
-                DbVersion::CURRENT => unreachable!(),
-            }
-        }
     }
 
     pub fn sort(&mut self) {
@@ -165,23 +128,11 @@ impl Database {
         }
     }
 
-    pub fn read(file: &Path) -> Result<Self> {
-        let mut result: Database = serde_cbor::from_reader(fs::File::open(file)?)?;
-        result.migrate();
-        result.sort();
-        Ok(result)
-    }
-
     pub fn into_map(self) -> SwitzerlandPlayerMap {
         self.players
             .into_iter()
             .map(|x| (x.id.clone(), x))
             .collect()
-    }
-
-    pub fn write(&self, file: &Path) -> Result<()> {
-        serde_cbor::to_writer(fs::File::create(file)?, self)?;
-        Ok(())
     }
 
     pub fn for_each_matching_mut(
@@ -234,15 +185,56 @@ impl Database {
     }
 }
 
-pub fn init_db(file: &Path) -> Result<()> {
-    Database::new().write(file)?;
-    Ok(())
+/// The path to the SQLite database
+pub fn database_path() -> Result<PathBuf> {
+    resolve_database_path(env_path("DATABASE_PATH")?, dirs::data_local_dir())
 }
 
-pub fn query(
-    file: &Path,
-    queries: Option<&Vec<String>>,
-    allow_sendou_id: bool,
-) -> Result<Vec<SwitzerlandPlayer>> {
-    Ok(Database::read(file)?.query(queries, allow_sendou_id))
+/// The path to back the SQLite database up to, if any
+pub fn database_backup_path() -> Result<Option<PathBuf>> {
+    env_path("DATABASE_BACKUP_PATH")
+}
+
+fn env_path(var: &str) -> Result<Option<PathBuf>> {
+    match dotenvy::var(var) {
+        Ok(path) => Ok(non_blank_path(&path)),
+        Err(dotenvy::Error::EnvVar(VarError::NotPresent)) => Ok(None),
+        Err(err) => Err(ErrorKind::InvalidEnv(var.to_string(), Box::new(err)).into()),
+    }
+}
+
+fn non_blank_path(path: &str) -> Option<PathBuf> {
+    (!path.trim().is_empty()).then(|| path.into())
+}
+
+fn resolve_database_path(
+    database_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<PathBuf> {
+    database_path
+        .or_else(|| data_dir.map(|dir| dir.join("switzerland-power-calc").join("switzerland.db")))
+        .ok_or_else(|| ErrorKind::MissingEnv("DATABASE_PATH".to_string()).into())
+}
+
+#[cfg(test)]
+mod test {
+    use super::{non_blank_path, resolve_database_path};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn database_path() {
+        let data_dir = || Some(PathBuf::from("data"));
+        let default = Path::new("data/switzerland-power-calc/switzerland.db");
+        assert_eq!(resolve_database_path(None, data_dir()).unwrap(), default);
+        assert_eq!(
+            resolve_database_path(non_blank_path(" "), data_dir()).unwrap(),
+            default
+        );
+        let overridden = non_blank_path("some where/db.db");
+        assert_eq!(
+            resolve_database_path(overridden, data_dir()).unwrap(),
+            Path::new("some where/db.db")
+        );
+        assert!(resolve_database_path(None, None).is_err());
+    }
 }

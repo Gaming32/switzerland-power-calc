@@ -6,7 +6,10 @@ pub mod schema;
 mod types;
 pub mod utils;
 
-use crate::db::{Database, PlayerId, SwitzerlandPlayer, SwitzerlandPlayerMap};
+use crate::db::{
+    BeginMode, LiveState, NewTeam, PlayerId, SavedTeam, Store, SwitzerlandPlayer,
+    SwitzerlandPlayerMap, TournamentRatingSnapshot, TournamentStore, database_backup_path,
+};
 use crate::sendou::discord::{DiscordEventHandler, DiscordHttp};
 use crate::sendou::lang::{CommandIdDisplay, Language};
 use crate::sendou::schema::{
@@ -40,7 +43,7 @@ use skillratings::glicko2::{Glicko2Config, Glicko2Rating, decay_deviation, glick
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write as IoWrite};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::exit;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -64,11 +67,8 @@ const USER_CHANNEL_PERMS: Permissions = Permissions::VIEW_CHANNEL
     .union(Permissions::SEND_MESSAGES)
     .union(Permissions::USE_APPLICATION_COMMANDS);
 
-#[tokio::main]
-pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) -> Result<()> {
-    if let Some(parent) = out_db.parent() {
-        fs::create_dir_all(parent)?;
-    }
+pub async fn sendou_cli(store: &Store, tournament_id: SendouId) -> Result<()> {
+    let backup_path = database_backup_path()?;
 
     let http_client = reqwest::ClientBuilder::new()
         .user_agent(concat!(
@@ -79,6 +79,21 @@ pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) ->
         ))
         .default_headers(sendou_read_token_headers()?)
         .build()?;
+
+    let tournament: GetTournamentResponse =
+        query_json!(http_client, "/api/tournament/{}", tournament_id);
+    let (tournament_store, begin_mode) = store
+        .begin_tournament(tournament_id, &tournament.name)
+        .await?;
+    println!(
+        "{} {}",
+        match begin_mode {
+            BeginMode::Start => "Starting",
+            BeginMode::Resume => "Resuming",
+            BeginMode::Redo => "Redoing",
+        },
+        tournament.name,
+    );
 
     let discord_user_languages = Arc::new(DashMap::new());
 
@@ -91,6 +106,7 @@ pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) ->
     .event_handler(DiscordEventHandler {
         ready: Mutex::new(Some(discord_ready_send)),
         language_command: language_command_lock.clone(),
+        store: store.clone(),
         language_output: discord_user_languages.clone(),
     })
     .activity(ActivityData::competing("Switzerland"))
@@ -128,12 +144,13 @@ pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) ->
     let leaderboard_channel = utils::env::<ChannelId>("DISCORD_LEADERBOARD_CHANNEL_ID")?;
     let moderator_channel = utils::env::<ChannelId>("DISCORD_MODERATOR_CHANNEL_ID")?;
 
-    let old_players = Database::read(in_db)?.into_map();
+    let old_players = tournament_store.base().await?.into_map();
     let mut new_players = old_players.clone();
 
     let tournament_teams: Vec<GetTournamentTeamsResponse> =
         query_json!(http_client, "/api/tournament/{}/teams", tournament_id);
-    let teams = initialize_teams(
+    let (teams, saved_teams) = initialize_teams(
+        &tournament_store,
         tournament_id,
         &tournament_teams,
         &mut new_players,
@@ -160,6 +177,8 @@ pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) ->
         chat_category.guild_id,
         guild_channels,
         chat_category.id,
+        &tournament_store,
+        &saved_teams,
         language_command_id,
         tournament_id,
         &http_client,
@@ -174,11 +193,12 @@ pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) ->
         &teams,
         &discord_user_languages,
         &discord_channels,
+        &tournament_store,
         tournament_id,
     )
     .await?;
 
-    let new_db = finalize_tournament(out_db, &old_players, new_players)?;
+    let new_db = finish_ratings(&old_players, new_players);
     send_summaries_to_discord(
         &discord_http,
         &*get_guild()?,
@@ -192,53 +212,36 @@ pub async fn sendou_cli(in_db: &Path, out_db: &Path, tournament_id: SendouId) ->
     )
     .await?;
 
+    // This is done after sending the summaries so that if that fails, the next run will resume from
+    // here rather than redoing the whole tournament
+    tournament_store.finalize(&new_db).await?;
+    store.backup_or_warn(backup_path.as_deref()).await;
+
     println!("Press enter when finished to clean up Discord channels");
     let _ = io::stdin().read(&mut [0]);
     clean_up_discord_channels(&discord_http, discord_channels.into_values()).await;
+    tournament_store.clear_channels().await?;
 
     get_guild()?
         .delete_command(discord_http.http(), language_command_id)
         .await?;
     discord_client.shard_manager.shutdown_all().await;
 
-    let new_user_languages = teams
-        .values()
-        .filter_map(|team| {
-            let player = team.members.first().unwrap();
-            discord_user_languages
-                .get(&player.discord_id)
-                .as_deref()
-                .copied()
-                .map(|lang| (player.user_id, lang))
-        })
-        .collect::<HashMap<_, _>>();
-    if !new_user_languages.is_empty() {
-        let mut new_db = new_db;
-        for user in &mut new_db.players {
-            let PlayerId::Sendou(sendou_id) = user.id else {
-                continue;
-            };
-            if let Some(new_language) = new_user_languages.get(&sendou_id) {
-                user.language = Some(*new_language);
-            }
-        }
-        new_db.write(out_db)?;
-    }
-
     Ok(())
 }
 
 async fn initialize_teams<'a>(
+    store: &TournamentStore,
     tournament_id: SendouId,
     tournament_teams: &'a [GetTournamentTeamsResponse],
     players: &mut SwitzerlandPlayerMap,
     http_client: &Client,
-) -> Result<TeamsMap<'a>> {
+) -> Result<(TeamsMap<'a>, HashMap<SendouId, SavedTeam>)> {
     let mut teams = HashMap::new();
     for player in players.values_mut() {
         player.since_played += 1;
     }
-    for team in tournament_teams {
+    let new_teams = tournament_teams.iter().map(|team| {
         let player = team.members.first().expect("Sendou team has no members");
         // Using unranked power because that's what we've historically done, and the math is tuned to it
         let starting_rating = team
@@ -246,6 +249,19 @@ async fn initialize_teams<'a>(
             .unranked
             .map_or(0.0, |power| (power - 1000.0) / 15.0)
             .clamp(-10.0, 40.0);
+        NewTeam {
+            team_id: team.id,
+            user_id: player.user_id,
+            discord_id: player.discord_id,
+            player_name: &player.name,
+            seed_rating: starting_rating * 10.0 + 1500.0,
+            seed_deviation: 350.0 - starting_rating.abs() * 3.75,
+        }
+    });
+    let saved_teams = store.save_teams(&new_teams.collect_vec()).await?;
+    for team in tournament_teams {
+        let player = team.members.first().unwrap();
+        let saved_team = &saved_teams[&team.id];
         teams.insert(team.id, team);
         // RD decay is applied later in post_initialize_teams once check-in has closed and it's
         // known which of these players actually checked in
@@ -254,11 +270,12 @@ async fn initialize_teams<'a>(
             .or_insert_with(|| SwitzerlandPlayer {
                 id: PlayerId::Sendou(player.user_id),
                 rating: Glicko2Rating {
-                    rating: starting_rating * 10.0 + 1500.0,
-                    deviation: 350.0 - starting_rating.abs() * 3.75,
+                    rating: saved_team.seed_rating,
+                    deviation: saved_team.seed_deviation,
                     ..Default::default()
                 },
                 unrated: true,
+                language: saved_team.language,
                 ..Default::default()
             })
             .display_name = Some(player.name.clone());
@@ -312,7 +329,7 @@ async fn initialize_teams<'a>(
             .error_for_status()?;
     }
 
-    Ok(teams)
+    Ok((teams, saved_teams))
 }
 
 async fn wait_for_tournament_start(
@@ -404,6 +421,8 @@ async fn post_initialize_teams(
     guild_id: GuildId,
     mut guild_channels_by_name: HashMap<String, ChannelId>,
     category: ChannelId,
+    store: &TournamentStore,
+    saved_teams: &HashMap<SendouId, SavedTeam>,
     language_command_id: CommandId,
     tournament_id: SendouId,
     http_client: &ReqwestClient,
@@ -412,6 +431,11 @@ async fn post_initialize_teams(
     println!("Creating Discord channels...");
 
     let mut channels = HashMap::new();
+
+    let existing_channels = guild_channels_by_name
+        .values()
+        .copied()
+        .collect::<HashSet<_>>();
 
     let me_user = discord_http.cache().current_user();
     let commentators_role = utils::env("DISCORD_COMMENTATORS_ROLE_ID")?;
@@ -428,6 +452,7 @@ async fn post_initialize_teams(
             continue;
         }
         let player = team.members.first().unwrap();
+        store.set_checked_in(team.id).await?;
 
         let switzerland_player = &mut players[&PlayerId::Sendou(player.user_id)];
 
@@ -450,9 +475,23 @@ async fn post_initialize_teams(
         let language_command =
             CommandIdDisplay(language.language_command_name(), language_command_id);
 
+        let saved_channel = saved_teams
+            .get(&team.id)
+            .and_then(|team| team.channel_id)
+            .filter(|channel| existing_channels.contains(channel));
+        if let Some(channel) = saved_channel
+            && !guess_language
+        {
+            channels.insert(team.id, channel);
+            continue;
+        }
+
         let user = player.discord_id.to_user(discord_http).await?;
         let channel_name = format!("switzerland-{}", user.name.replace('.', ""));
-        let channel = if let Some(channel) = guild_channels_by_name.remove(&channel_name) {
+        let channel = if let Some(channel) = saved_channel {
+            channel
+        } else if let Some(channel) = guild_channels_by_name.remove(&channel_name) {
+            store.set_channel(team.id, channel).await?;
             channel.say(discord_http, language.bot_crashed()).await?;
             channel
         } else {
@@ -485,6 +524,7 @@ async fn post_initialize_teams(
                         ]),
                 )
                 .await?;
+            store.set_channel(team.id, channel.id).await?;
             channel
                 .say(discord_http, language.channel_explanation(user.mention()))
                 .await?;
@@ -497,6 +537,7 @@ async fn post_initialize_teams(
                     language.language_command_explanation(&language_command, *language),
                 )
                 .await?;
+            store.try_set_language(player.user_id, *language).await?;
         }
         channels.insert(team.id, channel);
     }
@@ -512,11 +553,15 @@ async fn run_tournament(
     teams: &TeamsMap<'_>,
     discord_user_languages: &DashMap<UserId, Language>,
     discord_channels: &DiscordChannelsMap,
+    store: &TournamentStore,
     tournament_id: SendouId,
 ) -> Result<()> {
-    let mut command_engine = CommandEngine::new()?;
-
-    let mut completed_matches = HashSet::new();
+    let LiveState {
+        mut completed_matches,
+        mut announced,
+        ignored_matches,
+    } = store.live_state().await?;
+    let mut command_engine = CommandEngine::new(store.clone(), ignored_matches)?;
 
     let animation_generator = AsyncAnimationGenerator::new().await?;
     let top_player_count = leaderboard_count(players.len());
@@ -577,12 +622,25 @@ async fn run_tournament(
                 continue; // BYE
             }
             if tourney_match.winner_side.is_none() {
-                completed_matches.remove(&tourney_match.id);
+                if completed_matches.remove(&tourney_match.id).is_some() {
+                    announced.retain(|(match_id, _)| *match_id != tourney_match.id);
+                    store.reopen_match(tourney_match.id).await?;
+                }
                 continue;
             }
-            let new_match = completed_matches.insert(tourney_match.id);
             let (team1, player1, rating1, language1) = get_player(&tourney_match.opponent1);
             let (team2, player2, rating2, language2) = get_player(&tourney_match.opponent2);
+            let winner_id = match tourney_match.winner_side.unwrap() {
+                Side::Opponent1 => team1.id,
+                Side::Opponent2 => team2.id,
+            };
+            let previous_winner = completed_matches.insert(tourney_match.id, winner_id);
+            let new_match = previous_winner.is_none();
+            if previous_winner != Some(winner_id) {
+                store
+                    .record_match(tourney_match.id, team1.id, team2.id, winner_id)
+                    .await?;
+            }
             let (new_rating1, new_rating2) = glicko2(
                 &rating1,
                 &rating2,
@@ -619,18 +677,22 @@ async fn run_tournament(
                     || new_rank <= show_placement_count)
                     .then_some((old_rank, new_rank));
 
-                if !new_match {
+                if new_match {
+                    writeln!(
+                        command_engine.printer,
+                        "  {}",
+                        format_player_simply(Some(&old_player), player, false, true)
+                    )?;
+                }
+                // This is separate from new_match because the bot may have crashed after finding the
+                // match but before announcing it
+                if !announced.insert((tourney_match.id, team.id)) {
                     return Ok(());
                 }
-
-                writeln!(
-                    command_engine.printer,
-                    "  {}",
-                    format_player_simply(Some(&old_player), player, false, true)
-                )?;
                 send_progress_message_to_player(
                     http_client,
                     http,
+                    store,
                     discord_channels,
                     discord_user_languages,
                     tournament_id,
@@ -690,10 +752,11 @@ struct CommandEngine {
     printer: SharedWriter,
     ignored_matches: HashSet<SendouId>,
     interval: Interval,
+    store: TournamentStore,
 }
 
 impl CommandEngine {
-    fn new() -> Result<Self> {
+    fn new(store: TournamentStore, ignored_matches: HashSet<SendouId>) -> Result<Self> {
         let (action_send, action_recv) = tokio::sync::mpsc::unbounded_channel();
         let (rl, printer) = Readline::new("command> ".to_string())?;
         Self::start_task(rl, action_send, printer.clone());
@@ -704,8 +767,9 @@ impl CommandEngine {
         Ok(Self {
             action_recv,
             printer,
-            ignored_matches: HashSet::new(),
+            ignored_matches,
             interval,
+            store,
         })
     }
 
@@ -780,6 +844,7 @@ impl CommandEngine {
                     break;
                 }
                 CommandEngineAction::SkipMatch(id) => {
+                    self.store.ignore_match(id).await?;
                     self.ignored_matches.insert(id);
                     writeln!(self.printer, "Ignoring match {id}")?;
                 }
@@ -798,6 +863,7 @@ impl CommandEngine {
 fn send_progress_message_to_player(
     http_client: &ReqwestClient,
     discord_http: &DiscordHttp,
+    store: &TournamentStore,
     discord_channels: &DiscordChannelsMap,
     discord_user_languages: &DashMap<UserId, Language>,
     tournament_id: SendouId,
@@ -872,6 +938,7 @@ fn send_progress_message_to_player(
 
     let http_client = http_client.clone();
     let discord_http = discord_http.clone();
+    let store = store.clone();
     let set_id = tourney_match.id;
     let animation_generator = animation_generator.clone();
     let my_team_id = team.id;
@@ -918,6 +985,7 @@ fn send_progress_message_to_player(
                 }
                 return Err(result.into());
             }
+            store.mark_announced(set_id, my_team_id).await?;
             Ok::<(), Error>(())
         }
         .then(async move |result| {
@@ -937,18 +1005,16 @@ fn format_link(body: &str, link: &str) -> String {
     }
 }
 
-fn finalize_tournament(
-    out_db: &Path,
+fn finish_ratings(
     old_players: &SwitzerlandPlayerMap,
     new_players: SwitzerlandPlayerMap,
-) -> Result<Database> {
-    let new_db = Database::new_from_map(new_players);
-    new_db.write(out_db)?;
+) -> TournamentRatingSnapshot {
+    let new_db = TournamentRatingSnapshot::new_from_map(new_players);
 
     println!("\nSP comparison (switzerland-power-calc compare):");
     summarize_differences(old_players, &new_db.players);
 
-    Ok(new_db)
+    new_db
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -959,7 +1025,7 @@ async fn send_summaries_to_discord(
     leaderboard_channel: ChannelId,
     old_players: &SwitzerlandPlayerMap,
     teams: &TeamsMap<'_>,
-    new_db: &Database,
+    new_db: &TournamentRatingSnapshot,
     tournament_id: SendouId,
     http_client: &ReqwestClient,
 ) -> Result<()> {

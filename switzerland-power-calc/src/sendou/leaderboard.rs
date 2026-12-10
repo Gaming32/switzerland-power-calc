@@ -1,5 +1,5 @@
 use crate::counts::leaderboard_count;
-use crate::db::{Database, PlayerId, SwitzerlandPlayerMap};
+use crate::db::{PlayerId, SwitzerlandPlayerMap, TournamentRatingSnapshot};
 use crate::format_sp;
 use crate::sendou::format_link;
 use crate::sendou::utils::env_str;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 pub fn generate_leaderboard_messages(
     old_players: &SwitzerlandPlayerMap,
-    new_db: &Database,
+    new_db: &TournamentRatingSnapshot,
     player_id_to_discord_id: &HashMap<PlayerId, UserId>,
     max_message_len: usize,
 ) -> Vec<String> {

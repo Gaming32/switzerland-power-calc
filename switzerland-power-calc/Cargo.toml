@@ -9,6 +9,7 @@ chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 dashmap.workspace = true
 derive_more = { workspace = true, features = ["display"] }
+dirs.workspace = true
 dotenvy.workspace = true
 hashlink.workspace = true
 itertools.workspace = true
@@ -20,6 +21,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 serde_repr.workspace = true
 serenity = { workspace = true, default-features = false, features = ["rustls_backend", "client", "gateway", "cache", "model", "chrono"] }
 skillratings = { workspace = true, features = ["serde"] }
+sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "sqlite", "derive", "macros", "migrate"] }
 strsim.workspace = true
 switzerland-power-animated = { path = "../switzerland-power-animated" }
 thiserror.workspace = true
@@ -28,3 +30,6 @@ totally-ordered.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 unic-emoji-char.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
